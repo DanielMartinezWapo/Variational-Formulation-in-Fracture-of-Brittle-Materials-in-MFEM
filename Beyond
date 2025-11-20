@@ -1,0 +1,611 @@
+#include "mfem.hpp"
+#include <fstream>
+#include <iostream>
+
+using namespace std;
+using namespace mfem;
+double analytic_solution(const Vector &x);
+double analytic_rhs(const Vector &x);
+double Grad(const Vector &x);
+double Grado(const Vector &x);
+
+int main(int argc, char *argv[])
+{
+ 
+ 
+   // 1. Initialize MPI and HYPRE.
+   Mpi::Init();
+   int num_procs = Mpi::WorldSize();
+   int myid = Mpi::WorldRank();
+   Hypre::Init();
+
+   // 2. Parse command-line options.
+   const char *mesh_file = "../data/star.mesh";
+   int order = 1;
+   bool static_cond = false;
+   bool pa = false;
+   bool fa = false;
+   const char *device_config = "cpu";
+   bool visualization = true;
+   bool algebraic_ceed = false;
+
+   OptionsParser args(argc, argv);
+   args.AddOption(&mesh_file, "-m", "--mesh",
+                  "Mesh file to use.");
+   args.AddOption(&order, "-o", "--order",
+                  "Finite element order (polynomial degree) or -1 for"
+                  " isoparametric space.");
+   args.AddOption(&static_cond, "-sc", "--static-condensation", "-no-sc",
+                  "--no-static-condensation", "Enable static condensation.");
+   args.AddOption(&pa, "-pa", "--partial-assembly", "-no-pa",
+                  "--no-partial-assembly", "Enable Partial Assembly.");
+   args.AddOption(&fa, "-fa", "--full-assembly", "-no-fa",
+                  "--no-full-assembly", "Enable Full Assembly.");
+   args.AddOption(&device_config, "-d", "--device",
+                  "Device configuration string, see Device::Configure().");
+#ifdef MFEM_USE_CEED
+   args.AddOption(&algebraic_ceed, "-a", "--algebraic",
+                  "-no-a", "--no-algebraic",
+                  "Use algebraic Ceed solver");
+#endif
+   args.AddOption(&visualization, "-vis", "--visualization", "-no-vis",
+                  "--no-visualization",
+                  "Enable or disable GLVis visualization.");
+   args.Parse();
+   if (!args.Good())
+   {
+      if (myid == 0)
+      {
+         args.PrintUsage(cout);
+      }
+      return 1;
+   }
+   if (myid == 0)
+   {
+      args.PrintOptions(cout);
+   }
+
+   // 3. Enable hardware devices such as GPUs, and programming models such as
+   //    CUDA, OCCA, RAJA and OpenMP based on command line options.
+   Device device(device_config);
+   if (myid == 0) { device.Print(); }
+
+   // 4. Read the (serial) mesh from the given mesh file on all processors.  We
+   //    can handle triangular, quadrilateral, tetrahedral, hexahedral, surface
+   //    and volume meshes with the same code.
+   Mesh mesh(mesh_file, 1, 1);
+   int dim = mesh.Dimension();
+
+   // 5. Refine the serial mesh on all processors to increase the resolution. In
+   //    this example we do 'ref_levels' of uniform refinement. We choose
+   //    'ref_levels' to be the largest number that gives a final mesh with no
+   //    more than 10,000 elements.
+   {
+      int ref_levels =
+         (int)floor(log(10000./mesh.GetNE())/log(2.)/dim);
+      for (int l = 0; l < ref_levels; l++)
+      {
+         mesh.UniformRefinement();
+      }
+   }
+
+   // 6. Define a parallel mesh by a partitioning of the serial mesh. Refine
+   //    this mesh further in parallel to increase the resolution. Once the
+   //    parallel mesh is defined, the serial mesh can be deleted.
+   ParMesh pmesh(MPI_COMM_WORLD, mesh);
+   mesh.Clear();
+   {
+      int par_ref_levels = 2;
+      for (int l = 0; l < par_ref_levels; l++)
+      {
+         pmesh.UniformRefinement();
+      }
+   }
+
+   // 7. Define a parallel finite element space on the parallel mesh. Here we
+   //    use continuous Lagrange finite elements of the specified order. If
+   //    order < 1, we instead use an isoparametric/isogeometric space.
+   FiniteElementCollection *fec;
+   bool delete_fec;
+   if (order > 0)
+   {
+      fec = new H1_FECollection(order, dim);
+      delete_fec = true;
+   }
+   else if (pmesh.GetNodes())
+   {
+      fec = pmesh.GetNodes()->OwnFEC();
+      delete_fec = false;
+      if (myid == 0)
+      {
+         cout << "Using isoparametric FEs: " << fec->Name() << endl;
+      }
+   }
+   else
+   {
+      fec = new H1_FECollection(order = 1, dim);
+      delete_fec = true;
+   }
+   ParFiniteElementSpace fespace(&pmesh, fec);
+   HYPRE_BigInt size = fespace.GlobalTrueVSize();
+   if (myid == 0)
+   {
+      cout << "Number of finite element unknowns: " << size << endl;
+   }
+
+   // 8. Determine the list of true (i.e. parallel conforming) essential
+   //    boundary dofs. In this example, the boundary conditions are defined
+   //    by marking all the boundary attributes from the mesh as essential
+   //    (Dirichlet) and converting them to a list of true dofs.
+   Array<int> ess_tdof_list ;
+   
+   if (pmesh.bdr_attributes.Size())
+   {
+      Array<int> ess_bdr(pmesh.bdr_attributes.Max());
+      ess_bdr = 1;
+      fespace.GetEssentialTrueDofs(ess_bdr, ess_tdof_list);
+   }
+
+   // 9. Set up the parallel linear form b(.) which corresponds to the
+   //    right-hand side of the FEM linear system, which in this case is
+   //    (1,phi_i) where phi_i are the basis functions in fespace.
+   ParLinearForm b(&fespace);
+   ConstantCoefficient one(1.0);
+   
+   FunctionCoefficient v2(analytic_solution);
+   FunctionCoefficient v3(Grad);
+   FunctionCoefficient Forza(Grado);
+   
+   
+   ConstantCoefficient gamma(0.002);
+   ParGridFunction yy(&fespace);
+   yy.ProjectCoefficient(v3);
+  
+   GradientGridFunctionCoefficient diver(&yy);
+   InnerProductCoefficient prod(diver,diver);
+   ProductCoefficient v4(1,prod);
+   //b.AddDomainIntegrator(new DomainLFIntegrator(v4));
+   b.AddDomainIntegrator(new DomainLFIntegrator(Forza));
+   
+   //b.AddDomainIntegrator(new DomainLFIntegrator(v2));
+   //b.AddDomainIntegrator(new DomainLFIntegrator(one));
+   b.Assemble();
+
+   // 10. Define the solution vector x as a parallel finite element grid
+   //     function corresponding to fespace. Initialize x with initial guess of
+   //     zero, which satisfies the boundary conditions.
+   ParGridFunction x(&fespace);
+    FunctionCoefficient E11(analytic_solution);
+   x.ProjectCoefficient(E11);
+   x = 0.0;
+
+   // 11. Set up the parallel bilinear form a(.,.) on the finite element space
+   //     corresponding to the Laplacian operator -Delta, by adding the
+   //     Diffusion domain integrator.
+   ParBilinearForm a(&fespace);
+   if (pa) { a.SetAssemblyLevel(AssemblyLevel::PARTIAL); }
+   if (fa) { a.SetAssemblyLevel(AssemblyLevel::FULL); }
+   FunctionCoefficient v1(analytic_rhs);
+   a.AddDomainIntegrator(new DiffusionIntegrator(v1));
+   ConstantCoefficient n(0.009);
+   a.AddDomainIntegrator(new DiffusionIntegrator(n));
+
+   // 12. Assemble the parallel bilinear form and the corresponding linear
+   //     system, applying any necessary transformations such as: parallel
+   //     assembly, eliminating boundary conditions, applying conforming
+   //     constraints for non-conforming AMR, static condensation, etc.
+   if (static_cond) { a.EnableStaticCondensation(); }
+   a.Assemble();
+
+   OperatorPtr A;
+   Vector B, X;
+   a.FormLinearSystem(ess_tdof_list, x, b, A, X, B);
+
+   // 13. Solve the linear system A X = B.
+   //     * With full assembly, use the BoomerAMG preconditioner from hypre.
+   //     * With partial assembly, use Jacobi smoothing, for now.
+   Solver *prec = NULL;
+   if (pa)
+   {
+      if (UsesTensorBasis(fespace))
+      {
+         if (algebraic_ceed)
+         {
+            prec = new ceed::AlgebraicSolver(a, ess_tdof_list);
+         }
+         else
+         {
+            prec = new OperatorJacobiSmoother(a, ess_tdof_list);
+         }
+      }
+   }
+   else
+   {
+      prec = new HypreBoomerAMG;
+   }
+   CGSolver cg(MPI_COMM_WORLD);
+   cg.SetRelTol(1e-6);
+   cg.SetMaxIter(2000);
+   cg.SetPrintLevel(1);
+   if (prec) { cg.SetPreconditioner(*prec); }
+   cg.SetOperator(*A);
+   cg.Mult(B, X);
+   delete prec;
+
+   // 14. Recover the parallel grid function corresponding to X. This is the
+   //     local finite element solution on each processor.
+   a.RecoverFEMSolution(X, b, x);
+
+   // 15. Save the refined mesh and the solution in parallel. This output can
+   //     be viewed later using GLVis: "glvis -np <np> -m mesh -g sol".
+   {
+      ostringstream mesh_name, sol_name;
+      mesh_name << "mesh." << setfill('0') << setw(6) << myid;
+      sol_name << "sol." << setfill('0') << setw(6) << myid;
+
+      ofstream mesh_ofs(mesh_name.str().c_str());
+      mesh_ofs.precision(8);
+      pmesh.Print(mesh_ofs);
+
+      ofstream sol_ofs(sol_name.str().c_str());
+      sol_ofs.precision(8);
+      x.Save(sol_ofs);
+   }
+
+   
+  
+   ///////////////////////////////////////////////////////////////////////////////////////////
+   ///////////////////////////////////////////////////////////////////////////////////////////
+   ///////////////////////////////////////////////////////////////////////////////////////////
+   ///////////////////////////////////////////////////////////////////////////////////////////
+   ///////////////////////////////////////////////////////////////////////////////////////////
+   ///////////////////////////////////////////////////////////////////////////////////////////
+      GradientGridFunctionCoefficient Div1(&x);
+   InnerProductCoefficient Prod1(Div1,Div1);
+   ProductCoefficient neg(2,Prod1);
+   ProductCoefficient Prod2(1000,Prod1); 
+   int i = 0;
+     ParGridFunction y(&fespace);
+   ParLinearForm b1(&fespace); 
+   ParBilinearForm a1(&fespace); 
+   ParLinearForm b2(&fespace); 
+    ParGridFunction x2(&fespace);
+    ParBilinearForm a2(&fespace);
+    ParGridFunction uno(&fespace);
+    ParGridFunction xx2(&fespace);
+   uno = 1.0;
+      GridFunctionCoefficient uno1(&uno);
+   GridFunctionCoefficient f1(&y);
+   ProductCoefficient vcua1(f1,f1);
+   ProductCoefficient vdos1(-2,f1);
+   ProductCoefficient v211(1/(4*0.002),vcua1);
+   ProductCoefficient v212(1/(4*0.002),vdos1);
+   ProductCoefficient v213(1/(4*0.002),uno1);
+   ProductCoefficient v11(f1,f1);
+   GradientGridFunctionCoefficient dive1(&y);
+   InnerProductCoefficient produ(dive1,dive1);
+   ProductCoefficient v41(0.002,produ);
+   double aa4 = 1/(4*0.002);
+   ConstantCoefficient gamma3(135.55);
+   ConstantCoefficient gamma2(1.01);
+   ConstantCoefficient gamma4(210.525);
+  while(i<6)
+ {
+ i++; 
+
+  
+   y=1.0;	
+
+   
+   //b1.AddDomainIntegrator(new DomainLFIntegrator(neg));
+   b1.AddDomainIntegrator(new DomainLFIntegrator(gamma3));
+   //b1.AddDomainIntegrator(new DomainLFIntegrator(gamma3));
+   //b1.AddBoundaryIntegrator(new DomainLFIntegrator(one));
+  
+   b1.Assemble();
+   
+   if (pa) { a1.SetAssemblyLevel(AssemblyLevel::PARTIAL); }
+   if (fa) { a1.SetAssemblyLevel(AssemblyLevel::FULL); }
+   a1.AddDomainIntegrator(new MassIntegrator(Prod2));
+   a1.AddDomainIntegrator(new MassIntegrator(gamma4));
+   a1.AddDomainIntegrator(new DiffusionIntegrator(gamma2));
+ 
+   
+  
+   a1.Assemble();
+
+  OperatorPtr A1;
+   Vector B1, X1;
+   a1.FormLinearSystem(ess_tdof_list, y, b1, A1, X1, B1);
+
+   // 13. Solve the linear system A X = B.
+ 
+   Solver *prec1 = NULL;
+   if (pa)
+   {
+      if (UsesTensorBasis(fespace))
+      {
+         if (algebraic_ceed)
+         {
+            prec1 = new ceed::AlgebraicSolver(a1, ess_tdof_list);
+         }
+         else
+         {
+            prec1 = new OperatorJacobiSmoother(a1, ess_tdof_list);
+         }
+      }
+   }
+   else
+   {
+      prec1 = new HypreBoomerAMG;
+   }
+   CGSolver cg1(MPI_COMM_WORLD);
+   cg1.SetRelTol(1e-6);
+   cg1.SetMaxIter(2000);
+   cg1.SetPrintLevel(1);
+   if (prec1) { cg1.SetPreconditioner(*prec1); }
+   cg1.SetOperator(*A1);
+   cg1.Mult(B1, X1);
+   delete prec1;
+
+   // 14. Recover the parallel grid function corresponding to X.
+   a1.RecoverFEMSolution(X1, b1, y);
+
+   // 15. Save the refined mesh and the solution in parallel.
+   {
+      ostringstream mesh_name, sol_name;
+      mesh_name << "mesh." << setfill('0') << setw(6) << myid;
+      sol_name << "sol." << setfill('0') << setw(6) << myid;
+
+      ofstream mesh_ofs(mesh_name.str().c_str());
+      mesh_ofs.precision(8);
+      pmesh.Print(mesh_ofs);
+
+      ofstream sol_ofs(sol_name.str().c_str());
+      sol_ofs.precision(8);
+      y.Save(sol_ofs);
+       
+   }
+	
+	if(i==6)
+	{
+	if (visualization)
+   {
+      char vishost[] = "localhost";
+      int  visport   = 19916;
+      socketstream sol_sock(vishost, visport);
+      sol_sock << "parallel " << num_procs << " " << myid << "\n";
+      sol_sock.precision(8);
+      sol_sock << "solution\n" << pmesh << y << flush;
+	}
+
+   
+  
+   }
+   /////////////////////////////////////////////////////////////////////////////////////////////////////////////
+   /////////////////////////////////////////////////////////////////////////////////////////////////////////////
+   /////////////////////////////////////////////////////////////////////////////////////////////////////////////
+   /////////////////////////////////////////////////////////////////////////////////////////////////////////////
+   /////////////////////////////////////////////////////////////////////////////////////////////////////////////
+   /////////////////////////////////////////////////////////////////////////////////////////////////////////////
+   /////////////////////////////////////////////////////////////////////////////////////////////////////////////
+   
+
+   f1 = GridFunctionCoefficient(&y);
+
+   vdos1= ProductCoefficient (-2,f1);
+   v211 = ProductCoefficient (1/(4*0.002),vcua1);
+   v212 = ProductCoefficient (1/(4*0.002),vdos1);
+   v213 = ProductCoefficient (1/(4*0.002),uno1);
+   v11 = ProductCoefficient (f1,f1);
+   dive1 = GradientGridFunctionCoefficient (&y);
+   produ = InnerProductCoefficient (dive1,dive1);
+   v41 = ProductCoefficient (0.002,produ);
+   
+   b2.AddDomainIntegrator(new DomainLFIntegrator(Forza));
+    //b.AddBoundaryIntegrator(new DomainLFIntegrator(one));
+   //b2.AddDomainIntegrator(new DomainLFIntegrator(v4));
+   //b2.AddDomainIntegrator(new DomainLFIntegrator(v2));
+   //b2.AddDomainIntegrator(new DomainLFIntegrator(v212));
+   //b2.AddDomainIntegrator(new DomainLFIntegrator(v213));
+   //b2.AddDomainIntegrator(new DomainLFIntegrator(one));
+   b2.Assemble();
+
+   // 10. Define the solution vector x as a parallel finite element grid
+   //     function corresponding to fespace. Initialize x with initial guess of
+   //     zero, which satisfies the boundary conditions.
+  x2.ProjectCoefficient(E11);
+   x2 = 0.0;
+
+   // 11. Set up the parallel bilinear form a(.,.) on the finite element space
+   //     corresponding to the Laplacian operator -Delta, by adding the
+   //     Diffusion domain integrator.
+   
+   if (pa) { a2.SetAssemblyLevel(AssemblyLevel::PARTIAL); }
+   if (fa) { a2.SetAssemblyLevel(AssemblyLevel::FULL); }
+   a2.AddDomainIntegrator(new DiffusionIntegrator(v11));
+   a2.AddDomainIntegrator(new DiffusionIntegrator(n));
+   // 12. Assemble the parallel bilinear form and the corresponding linear
+   //     system, applying any necessary transformations such as: parallel
+   //     assembly, eliminating boundary conditions, applying conforming
+   //     constraints for non-conforming AMR, static condensation, etc.
+   if (static_cond) { a2.EnableStaticCondensation(); }
+   a2.Assemble();
+
+   OperatorPtr A2;
+   Vector B2, X2;
+   a2.FormLinearSystem(ess_tdof_list, x2, b2, A2, X2, B2);
+
+   // 13. Solve the linear system A X = B.
+   //     * With full assembly, use the BoomerAMG preconditioner from hypre.
+   //     * With partial assembly, use Jacobi smoothing, for now.
+   Solver *prec2 = NULL;
+   if (pa)
+   {
+      if (UsesTensorBasis(fespace))
+      {
+         if (algebraic_ceed)
+         {
+            prec2 = new ceed::AlgebraicSolver(a2, ess_tdof_list);
+         }
+         else
+         {
+            prec2 = new OperatorJacobiSmoother(a2, ess_tdof_list);
+         }
+      }
+   }
+   else
+   {
+      prec2 = new HypreBoomerAMG;
+   }
+   CGSolver cg2(MPI_COMM_WORLD);
+   cg2.SetRelTol(1e-6);
+   cg2.SetMaxIter(2000);
+   cg2.SetPrintLevel(1);
+   if (prec2) { cg2.SetPreconditioner(*prec2); }
+   cg.SetOperator(*A2);
+   cg.Mult(B2, X2);
+   delete prec2;
+
+   // 14. Recover the parallel grid function corresponding to X. This is the
+   //     local finite element solution on each processor.
+   a2.RecoverFEMSolution(X2, b2, x2);
+
+   // 15. Save the refined mesh and the solution in parallel. This output can
+   //     be viewed later using GLVis: "glvis -np <np> -m mesh -g sol".
+   {
+      ostringstream mesh_name, sol_name;
+      mesh_name << "mesh." << setfill('0') << setw(6) << myid;
+      sol_name << "sol." << setfill('0') << setw(6) << myid;
+
+      ofstream mesh_ofs(mesh_name.str().c_str());
+      mesh_ofs.precision(8);
+      pmesh.Print(mesh_ofs);
+
+      ofstream sol_ofs(sol_name.str().c_str());
+      sol_ofs.precision(8);
+      x2.Save(sol_ofs);
+   }
+
+ 
+  
+   ///////////////////////////////////////////////////////////////////////////////////////////
+   ///////////////////////////////////////////////////////////////////////////////////////////
+   ///////////////////////////////////////////////////////////////////////////////////////////
+   ///////////////////////////////////////////////////////////////////////////////////////////
+   ///////////////////////////////////////////////////////////////////////////////////////////
+   ///////////////////////////////////////////////////////////////////////////////////////////
+   
+   Div1 = GradientGridFunctionCoefficient (&x2);
+   Prod1 = InnerProductCoefficient(Div1,Div1);
+   neg = ProductCoefficient(2,Prod1);
+   Prod2 = ProductCoefficient(1000,Prod1);   
+   if(i<6)
+   { 
+  a1.Update(NULL);
+  a2.Update(NULL);
+  b1.Update(NULL);
+  b2.Update(NULL);
+  }
+  else
+  {
+       // 16. Send the solution by socket to a GLVis server.
+  // 16. Send the solution by socket to a GLVis server.
+   if (visualization)
+   {
+      char vishost[] = "localhost";
+      int  visport   = 19916;
+      socketstream sol_sock(vishost, visport);
+      sol_sock << "parallel " << num_procs << " " << myid << "\n";
+      sol_sock.precision(8);
+      sol_sock << "solution\n" << pmesh << x2 << flush;
+   }
+a1.Update(NULL);
+  a2.Update(NULL);
+  b1.Update(NULL);
+  b2.Update(NULL);
+  }
+  }
+ // 17. Free the used memory.
+   if (delete_fec)
+   {
+      delete fec;
+   }   
+
+
+return 0;
+}
+double analytic_solution(const Vector &x3)
+{
+  int dim = x3.Size();
+   double x1 = x3(0);
+   double y = x3(1);
+   double z;
+  if(dim == 3)
+   {
+   double z = x3(2);
+   }
+   else
+   {
+   z = 1;
+  }
+   double v=(1-sin(2*x1)*sin(3*y)*sin(7*z));
+   
+   return x1;
+}
+
+double analytic_rhs(const Vector &xx)
+{
+ int dim = xx.Size();
+   double x1 = xx(0);
+   double y = xx(1);
+   double z;
+   if(dim == 3)
+   {
+   double z = xx(2);
+   }
+   else
+   {
+    z = 1;
+  }
+   double v=(1);
+   
+   return v;
+}
+double Grad(const Vector &xx)
+{
+ int dim = xx.Size();
+   double x1 = xx(0);
+   double y = xx(1);
+   double z;
+      if(dim == 3)
+   {
+   z = xx(2);
+   }
+   else 
+   {
+  z = 1;
+  }
+   double v=(1);
+   
+   return v;
+}
+double Grado(const Vector &xx)
+{
+ int dim = xx.Size();
+   double x1 = xx(0);
+   double y = xx(1);
+   double z;
+      if(dim == 3)
+   {
+   z = xx(2);
+   }
+   else 
+   {
+  z = 1;
+  }
+   //double v=(x1-2*y+z)*(x1-2*y+z);
+   double v=(1);
+   
+   return 5*sin(3*x1)*sin(3*y)*sin(3*z);
+}
